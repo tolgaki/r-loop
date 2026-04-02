@@ -1,0 +1,28 @@
+## .NET
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+*.user
+*.suo
+*.cache
+*.log
+
+## IDE
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+
+## OS
+.DS_Store
+Thumbs.db
+
+## Secrets — never commit these
+.env
+appsettings.Development.json
+appsettings.Local.json
+*.pfx
+*.key
