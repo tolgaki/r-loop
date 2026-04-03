@@ -1,3 +1,4 @@
+using System.ClientModel;
 using System.Text;
 using System.Text.Json;
 using OpenAI;
@@ -28,6 +29,11 @@ public sealed class QueryOrchestrator
         - Consider synonyms, abbreviations, and related terms for follow-up queries
         - Prefer quality over quantity — only select truly relevant results in finish
         - You can call multiple search tools in a single response to parallelize queries
+        - If a search returns no results, try alternative phrasings, broader terms, or remove filters
+        - Avoid selecting near-duplicate documents (same content at different URLs or versions)
+        - When multiple results cover similar content, prefer the one with the higher relevance score
+        - If results include sensitivity labels, note them but do not exclude solely based on label
+        - Duplicate results across searches are automatically removed; only unique results are shown
 
         The accumulated results are numbered with global indices. Use those numbers when calling finish.
         """;
@@ -90,7 +96,7 @@ public sealed class QueryOrchestrator
     public QueryOrchestrator(RetrievalApiClient retrievalClient, string openAiApiKey, int maxIterations = 5)
     {
         _retrievalClient = retrievalClient;
-        _chatClient = new ChatClient(Model, openAiApiKey);
+        _chatClient = new ChatClient(Model, new ApiKeyCredential(openAiApiKey));
         _maxIterations = maxIterations;
     }
 
@@ -108,6 +114,7 @@ public sealed class QueryOrchestrator
         };
 
         var accumulatedResults = new List<RetrievalHit>();
+        var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (int iteration = 0; iteration < _maxIterations; iteration++)
         {
@@ -117,15 +124,39 @@ public sealed class QueryOrchestrator
             {
                 messages.Add(new AssistantChatMessage(completion));
 
-                foreach (var toolCall in completion.ToolCalls)
-                {
-                    var result = await HandleToolCallAsync(
-                        toolCall, dataSource, accumulatedResults, iteration, ct);
+                // Separate search and finish calls for parallel execution
+                var searchCalls = completion.ToolCalls.Where(tc => tc.FunctionName == "search").ToList();
+                var finishCall = completion.ToolCalls.FirstOrDefault(tc => tc.FunctionName == "finish");
+                var otherCalls = completion.ToolCalls.Where(tc => tc.FunctionName is not "search" and not "finish").ToList();
 
+                // Execute all searches in parallel
+                if (searchCalls.Count > 0)
+                {
+                    var searchTasks = searchCalls.Select(tc =>
+                        ExecuteSearchAsync(tc, dataSource, iteration, ct)).ToArray();
+                    var searchResults = await Task.WhenAll(searchTasks);
+
+                    for (int i = 0; i < searchCalls.Count; i++)
+                    {
+                        var toolMessage = MergeSearchResult(
+                            searchResults[i], accumulatedResults, seenUrls);
+                        messages.Add(new ToolChatMessage(searchCalls[i].Id, toolMessage));
+                    }
+                }
+
+                // Handle unknown tools
+                foreach (var tc in otherCalls)
+                {
+                    messages.Add(new ToolChatMessage(tc.Id, $"Unknown tool: {tc.FunctionName}"));
+                }
+
+                // Handle finish last
+                if (finishCall is not null)
+                {
+                    var result = HandleFinish(finishCall, accumulatedResults);
                     if (result.IsFinished)
                         return result.Output!;
-
-                    messages.Add(new ToolChatMessage(toolCall.Id, result.Output!));
+                    messages.Add(new ToolChatMessage(finishCall.Id, result.Output!));
                 }
             }
             else if (completion.FinishReason == ChatFinishReason.Stop)
@@ -148,10 +179,34 @@ public sealed class QueryOrchestrator
         return SerializeResults(accumulatedResults);
     }
 
-    private async Task<ToolCallResult> HandleToolCallAsync(
+    private string MergeSearchResult(
+        SearchResult result,
+        List<RetrievalHit> accumulatedResults,
+        HashSet<string> seenUrls)
+    {
+        if (!result.IsSuccess)
+            return result.Error!;
+
+        var hits = result.Hits!;
+        var uniqueHits = hits
+            .Where(h => h.WebUrl is null || seenUrls.Add(h.WebUrl))
+            .ToList();
+        var dupeCount = hits.Count - uniqueHits.Count;
+
+        int startIdx = accumulatedResults.Count;
+        accumulatedResults.AddRange(uniqueHits);
+
+        var summary = FormatResultsForLlm(uniqueHits, startIdx);
+        if (dupeCount > 0)
+            summary += $"({dupeCount} duplicate result(s) omitted)\n";
+
+        Console.Error.WriteLine($"  Found {hits.Count} results ({dupeCount} duplicates removed, total: {accumulatedResults.Count})");
+        return summary;
+    }
+
+    private async Task<SearchResult> ExecuteSearchAsync(
         ChatToolCall toolCall,
         string dataSource,
-        List<RetrievalHit> accumulatedResults,
         int iteration,
         CancellationToken ct)
     {
@@ -160,48 +215,55 @@ public sealed class QueryOrchestrator
             using var args = JsonDocument.Parse(toolCall.FunctionArguments);
             var root = args.RootElement;
 
-            if (toolCall.FunctionName == "search")
-            {
-                var query = root.GetProperty("query").GetString()!;
-                var filter = root.TryGetProperty("filter", out var f) ? f.GetString() : null;
-                var maxResults = root.TryGetProperty("max_results", out var m) ? m.GetInt32() : 10;
+            var query = root.GetProperty("query").GetString()!;
+            var filter = root.TryGetProperty("filter", out var f) ? f.GetString() : null;
+            var maxResults = root.TryGetProperty("max_results", out var m) ? m.GetInt32() : 10;
 
-                Console.Error.WriteLine($"[Iteration {iteration + 1}] Searching: \"{query}\"{(filter is not null ? $" (filter: {filter})" : "")}");
+            Console.Error.WriteLine($"[Iteration {iteration + 1}] Searching: \"{query}\"{(filter is not null ? $" (filter: {filter})" : "")}");
 
-                var response = await _retrievalClient.SearchAsync(query, dataSource, maxResults, filter, ct);
-                int startIdx = accumulatedResults.Count;
-                accumulatedResults.AddRange(response.RetrievalHits);
-
-                Console.Error.WriteLine($"  Found {response.RetrievalHits.Count} results (total: {accumulatedResults.Count})");
-
-                var summary = FormatResultsForLlm(response.RetrievalHits, startIdx);
-                return new ToolCallResult { Output = summary };
-            }
-
-            if (toolCall.FunctionName == "finish")
-            {
-                var indices = root.GetProperty("selected_indices")
-                    .EnumerateArray()
-                    .Select(e => e.GetInt32())
-                    .Where(i => i >= 0 && i < accumulatedResults.Count)
-                    .Distinct()
-                    .ToList();
-
-                var reasoning = root.TryGetProperty("reasoning", out var r) ? r.GetString() : null;
-                if (reasoning is not null)
-                    Console.Error.WriteLine($"[Finish] {reasoning}");
-
-                Console.Error.WriteLine($"[Finish] Selected {indices.Count} of {accumulatedResults.Count} results");
-
-                var selected = indices.Select(i => accumulatedResults[i]).ToList();
-                return new ToolCallResult { Output = SerializeResults(selected), IsFinished = true };
-            }
-
-            return new ToolCallResult { Output = $"Unknown tool: {toolCall.FunctionName}" };
+            var response = await _retrievalClient.SearchAsync(query, dataSource, maxResults, filter, ct);
+            return new SearchResult { Hits = response.RetrievalHits };
         }
         catch (JsonException ex)
         {
-            Console.Error.WriteLine($"[Warning] Failed to parse tool arguments: {ex.Message}");
+            Console.Error.WriteLine($"[Warning] Failed to parse search arguments: {ex.Message}");
+            return new SearchResult { Error = $"Error parsing arguments: {ex.Message}. Please try again with valid JSON." };
+        }
+        catch (HttpRequestException ex)
+        {
+            Console.Error.WriteLine($"[Warning] Search failed: {ex.Message}");
+            return new SearchResult { Error = $"Search failed: {ex.Message}. Try a different query." };
+        }
+    }
+
+    private ToolCallResult HandleFinish(
+        ChatToolCall toolCall,
+        List<RetrievalHit> accumulatedResults)
+    {
+        try
+        {
+            using var args = JsonDocument.Parse(toolCall.FunctionArguments);
+            var root = args.RootElement;
+
+            var indices = root.GetProperty("selected_indices")
+                .EnumerateArray()
+                .Select(e => e.GetInt32())
+                .Where(i => i >= 0 && i < accumulatedResults.Count)
+                .Distinct()
+                .ToList();
+
+            var reasoning = root.TryGetProperty("reasoning", out var r) ? r.GetString() : null;
+            if (reasoning is not null)
+                Console.Error.WriteLine($"[Finish] {reasoning}");
+
+            Console.Error.WriteLine($"[Finish] Selected {indices.Count} of {accumulatedResults.Count} results");
+
+            var selected = indices.Select(i => accumulatedResults[i]).ToList();
+            return new ToolCallResult { Output = SerializeResults(selected), IsFinished = true };
+        }
+        catch (JsonException ex)
+        {
+            Console.Error.WriteLine($"[Warning] Failed to parse finish arguments: {ex.Message}");
             return new ToolCallResult { Output = $"Error parsing arguments: {ex.Message}. Please try again with valid JSON." };
         }
     }
@@ -222,6 +284,13 @@ public sealed class QueryOrchestrator
             sb.AppendLine($"[{startIndex + i}] \"{title}\"");
             sb.AppendLine($"  URL: {hit.WebUrl}");
             sb.AppendLine($"  Type: {hit.ResourceType}");
+
+            var author = hit.ResourceMetadata?.GetValueOrDefault("author");
+            if (author is not null)
+                sb.AppendLine($"  Author: {author}");
+
+            if (hit.SensitivityLabel?.DisplayName is not null)
+                sb.AppendLine($"  Sensitivity: {hit.SensitivityLabel.DisplayName}");
 
             foreach (var extract in hit.Extracts.Take(2))
             {
@@ -248,5 +317,12 @@ public sealed class QueryOrchestrator
     {
         public string? Output;
         public bool IsFinished;
+    }
+
+    private readonly struct SearchResult
+    {
+        public List<RetrievalHit>? Hits { get; init; }
+        public string? Error { get; init; }
+        public bool IsSuccess => Hits is not null;
     }
 }

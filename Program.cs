@@ -51,6 +51,7 @@ rootCommand.SetAction(async parseResult =>
     if (string.IsNullOrEmpty(clientId))
     {
         Console.Error.WriteLine("Error: AZURE_CLIENT_ID environment variable is required.");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -58,27 +59,41 @@ rootCommand.SetAction(async parseResult =>
     if (string.IsNullOrEmpty(openAiKey))
     {
         Console.Error.WriteLine("Error: OPENAI_API_KEY environment variable is required.");
+        Environment.ExitCode = 1;
         return;
     }
 
     var tenantId = Environment.GetEnvironmentVariable("AZURE_TENANT_ID") ?? "organizations";
 
+    using var cts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+
     try
     {
         var authService = new MsalAuthService(clientId, tenantId);
-        var retrievalClient = new RetrievalApiClient(authService);
+        using var retrievalClient = new RetrievalApiClient(authService);
         var orchestrator = new QueryOrchestrator(retrievalClient, openAiKey, maxIterations);
 
         Console.Error.WriteLine($"Query: \"{query}\"");
         Console.Error.WriteLine($"Data source: {dataSource}");
         Console.Error.WriteLine();
 
-        var result = await orchestrator.RunAsync(query, dataSource, CancellationToken.None);
+        var result = await orchestrator.RunAsync(query, dataSource, cts.Token);
         Console.WriteLine(result);
     }
-    catch (Exception ex) when (ex is not OperationCanceledException)
+    catch (OperationCanceledException)
+    {
+        Console.Error.WriteLine("Operation cancelled.");
+        Environment.ExitCode = 130;
+    }
+    catch (Exception ex)
     {
         Console.Error.WriteLine($"Error: {ex.Message}");
+        Environment.ExitCode = 1;
     }
 });
 

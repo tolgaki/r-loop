@@ -10,6 +10,7 @@ public sealed class MsalAuthService
 
     private readonly string _clientId;
     private readonly string _tenantId;
+    private readonly SemaphoreSlim _appLock = new(1, 1);
     private IPublicClientApplication? _app;
     private bool _useBroker;
 
@@ -20,13 +21,13 @@ public sealed class MsalAuthService
         _useBroker = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
     }
 
-    public async Task<string> GetTokenAsync(CancellationToken ct = default)
+    public async Task<string> GetTokenAsync(CancellationToken ct = default, bool forceRefresh = false)
     {
         if (_useBroker)
         {
             try
             {
-                return await AcquireTokenCoreAsync(ct);
+                return await AcquireTokenCoreAsync(ct, forceRefresh);
             }
             catch (Exception ex) when (IsBrokerError(ex))
             {
@@ -36,10 +37,10 @@ public sealed class MsalAuthService
             }
         }
 
-        return await AcquireTokenCoreAsync(ct);
+        return await AcquireTokenCoreAsync(ct, forceRefresh);
     }
 
-    private async Task<string> AcquireTokenCoreAsync(CancellationToken ct)
+    private async Task<string> AcquireTokenCoreAsync(CancellationToken ct, bool forceRefresh = false)
     {
         var app = await GetOrCreateAppAsync();
 
@@ -51,7 +52,10 @@ public sealed class MsalAuthService
         {
             try
             {
-                var silent = await app.AcquireTokenSilent(Scopes, account).ExecuteAsync(ct);
+                var silentBuilder = app.AcquireTokenSilent(Scopes, account);
+                if (forceRefresh)
+                    silentBuilder = silentBuilder.WithForceRefresh(true);
+                var silent = await silentBuilder.ExecuteAsync(ct);
                 return silent.AccessToken;
             }
             catch (MsalUiRequiredException) { }
@@ -62,8 +66,10 @@ public sealed class MsalAuthService
         {
             try
             {
-                var brokerSilent = await app.AcquireTokenSilent(Scopes, PublicClientApplication.OperatingSystemAccount)
-                    .ExecuteAsync(ct);
+                var brokerBuilder = app.AcquireTokenSilent(Scopes, PublicClientApplication.OperatingSystemAccount);
+                if (forceRefresh)
+                    brokerBuilder = brokerBuilder.WithForceRefresh(true);
+                var brokerSilent = await brokerBuilder.ExecuteAsync(ct);
                 return brokerSilent.AccessToken;
             }
             catch (MsalUiRequiredException) { }
@@ -78,21 +84,31 @@ public sealed class MsalAuthService
     {
         if (_app is not null) return _app;
 
-        var builder = PublicClientApplicationBuilder.Create(_clientId)
-            .WithAuthority(AzureCloudInstance.AzurePublic, _tenantId)
-            .WithRedirectUri("http://localhost");
-
-        if (_useBroker)
+        await _appLock.WaitAsync();
+        try
         {
-            var brokerOpts = new BrokerOptions(BrokerOptions.OperatingSystems.Windows | BrokerOptions.OperatingSystems.OSX);
-            builder.WithBroker(brokerOpts);
+            if (_app is not null) return _app;
+
+            var builder = PublicClientApplicationBuilder.Create(_clientId)
+                .WithAuthority(AzureCloudInstance.AzurePublic, _tenantId)
+                .WithRedirectUri("http://localhost");
+
+            if (_useBroker)
+            {
+                var brokerOpts = new BrokerOptions(BrokerOptions.OperatingSystems.Windows | BrokerOptions.OperatingSystems.OSX);
+                builder.WithBroker(brokerOpts);
+            }
+
+            var app = builder.Build();
+            await RegisterTokenCacheAsync(app);
+
+            _app = app;
+            return app;
         }
-
-        var app = builder.Build();
-        await RegisterTokenCacheAsync(app);
-
-        _app = app;
-        return app;
+        finally
+        {
+            _appLock.Release();
+        }
     }
 
     private static bool IsBrokerError(Exception ex)

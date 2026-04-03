@@ -6,7 +6,7 @@ using RetrievalLoop.Auth;
 
 namespace RetrievalLoop.Graph;
 
-public sealed class RetrievalApiClient
+public sealed class RetrievalApiClient : IDisposable
 {
     private readonly MsalAuthService _authService;
     private readonly HttpClient _http;
@@ -14,8 +14,14 @@ public sealed class RetrievalApiClient
     public RetrievalApiClient(MsalAuthService authService)
     {
         _authService = authService;
-        _http = new HttpClient { BaseAddress = new Uri("https://graph.microsoft.com/v1.0/") };
+        _http = new HttpClient
+        {
+            BaseAddress = new Uri("https://graph.microsoft.com/v1.0/"),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
     }
+
+    public void Dispose() => _http.Dispose();
 
     public async Task<RetrievalResponse> SearchAsync(
         string queryString,
@@ -39,7 +45,7 @@ public sealed class RetrievalApiClient
 
     private async Task<RetrievalResponse> SendWithRetryAsync(string json, CancellationToken ct, bool isRetry = false)
     {
-        var token = await _authService.GetTokenAsync(ct);
+        var token = await _authService.GetTokenAsync(ct, forceRefresh: isRetry);
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "copilot/retrieval")
         {
