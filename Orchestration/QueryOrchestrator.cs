@@ -136,33 +136,11 @@ public sealed class QueryOrchestrator
                         ExecuteSearchAsync(tc, dataSource, iteration, ct)).ToArray();
                     var searchResults = await Task.WhenAll(searchTasks);
 
-                    // Merge results sequentially for dedup + correct indexing
                     for (int i = 0; i < searchCalls.Count; i++)
                     {
-                        var (toolMessage, newHits) = searchResults[i];
-
-                        if (newHits is not null)
-                        {
-                            var uniqueHits = newHits
-                                .Where(h => h.WebUrl is null || seenUrls.Add(h.WebUrl))
-                                .ToList();
-                            var dupeCount = newHits.Count - uniqueHits.Count;
-
-                            int startIdx = accumulatedResults.Count;
-                            accumulatedResults.AddRange(uniqueHits);
-
-                            var summary = FormatResultsForLlm(uniqueHits, startIdx);
-                            if (dupeCount > 0)
-                                summary += $"({dupeCount} duplicate result(s) omitted)\n";
-
-                            Console.Error.WriteLine($"  Found {newHits.Count} results ({dupeCount} duplicates removed, total: {accumulatedResults.Count})");
-                            messages.Add(new ToolChatMessage(searchCalls[i].Id, summary));
-                        }
-                        else
-                        {
-                            // Error case - toolMessage contains the error string
-                            messages.Add(new ToolChatMessage(searchCalls[i].Id, toolMessage));
-                        }
+                        var toolMessage = MergeSearchResult(
+                            searchResults[i], accumulatedResults, seenUrls);
+                        messages.Add(new ToolChatMessage(searchCalls[i].Id, toolMessage));
                     }
                 }
 
@@ -201,7 +179,32 @@ public sealed class QueryOrchestrator
         return SerializeResults(accumulatedResults);
     }
 
-    private async Task<(string ToolMessage, List<RetrievalHit>? Hits)> ExecuteSearchAsync(
+    private string MergeSearchResult(
+        SearchResult result,
+        List<RetrievalHit> accumulatedResults,
+        HashSet<string> seenUrls)
+    {
+        if (!result.IsSuccess)
+            return result.Error!;
+
+        var hits = result.Hits!;
+        var uniqueHits = hits
+            .Where(h => h.WebUrl is null || seenUrls.Add(h.WebUrl))
+            .ToList();
+        var dupeCount = hits.Count - uniqueHits.Count;
+
+        int startIdx = accumulatedResults.Count;
+        accumulatedResults.AddRange(uniqueHits);
+
+        var summary = FormatResultsForLlm(uniqueHits, startIdx);
+        if (dupeCount > 0)
+            summary += $"({dupeCount} duplicate result(s) omitted)\n";
+
+        Console.Error.WriteLine($"  Found {hits.Count} results ({dupeCount} duplicates removed, total: {accumulatedResults.Count})");
+        return summary;
+    }
+
+    private async Task<SearchResult> ExecuteSearchAsync(
         ChatToolCall toolCall,
         string dataSource,
         int iteration,
@@ -219,17 +222,17 @@ public sealed class QueryOrchestrator
             Console.Error.WriteLine($"[Iteration {iteration + 1}] Searching: \"{query}\"{(filter is not null ? $" (filter: {filter})" : "")}");
 
             var response = await _retrievalClient.SearchAsync(query, dataSource, maxResults, filter, ct);
-            return ("", response.RetrievalHits);
+            return new SearchResult { Hits = response.RetrievalHits };
         }
         catch (JsonException ex)
         {
             Console.Error.WriteLine($"[Warning] Failed to parse search arguments: {ex.Message}");
-            return ($"Error parsing arguments: {ex.Message}. Please try again with valid JSON.", null);
+            return new SearchResult { Error = $"Error parsing arguments: {ex.Message}. Please try again with valid JSON." };
         }
         catch (HttpRequestException ex)
         {
             Console.Error.WriteLine($"[Warning] Search failed: {ex.Message}");
-            return ($"Search failed: {ex.Message}. Try a different query.", null);
+            return new SearchResult { Error = $"Search failed: {ex.Message}. Try a different query." };
         }
     }
 
@@ -314,5 +317,12 @@ public sealed class QueryOrchestrator
     {
         public string? Output;
         public bool IsFinished;
+    }
+
+    private readonly struct SearchResult
+    {
+        public List<RetrievalHit>? Hits { get; init; }
+        public string? Error { get; init; }
+        public bool IsSuccess => Hits is not null;
     }
 }
