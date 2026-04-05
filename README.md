@@ -230,11 +230,11 @@ The LLM has access to two tools:
    - Formats a concise summary for the LLM (title, URL, type, truncated extracts with relevance scores)
    - Adds the summary as a `ToolMessage` in the conversation
 
-4. **Parallel tool calls**: The LLM can invoke multiple `search` calls in a single turn. Each is executed sequentially, and all tool responses are added to the conversation before the next LLM turn.
+4. **Parallel tool calls**: The LLM can invoke multiple `search` calls in a single turn. These searches are executed in parallel, and all tool responses are added to the conversation before the next LLM turn.
 
 5. **Finish**: When the LLM calls `finish`, it provides the indices of results it deems relevant plus its reasoning. The orchestrator filters the accumulated results and returns them as JSON.
 
-6. **Safety**: A configurable `--max-iterations` (default 5) prevents runaway loops. If the LLM hasn't called `finish` by the limit, all accumulated results are returned.
+6. **Safety**: Tool use is required for the retrieval loop. If the model responds with plain text instead of using tools, the orchestrator re-prompts it to continue with `search` and `finish`. A configurable `--max-iterations` (default 5) prevents runaway loops; if the limit is reached, the orchestrator forces a final `finish` over the accumulated candidates instead of returning every hit.
 
 #### System Prompt Strategy
 
@@ -261,7 +261,8 @@ To keep the LLM conversation manageable:
 1. **Broker first**: Attempts brokered auth (Windows WAM / macOS Enterprise SSO plug-in) for seamless SSO
 2. **Broker fallback**: If the broker is unavailable (no Company Portal, no SSO extension), automatically falls back to browser-based interactive auth
 3. **Silent renewal**: On subsequent runs, tokens are acquired silently from the persistent cache
-4. **Token cache**: Stored securely per-platform -- macOS Keychain, Windows DPAPI, Linux Keyring
+4. **Tenant-aware account selection**: When `AZURE_TENANT_ID` is set to a specific tenant, cached accounts are filtered to that tenant to avoid cross-tenant sign-in surprises
+5. **Token cache**: Stored securely per-platform -- macOS Keychain, Windows DPAPI, Linux Keyring
 
 ### Retrieval API Client
 
@@ -302,7 +303,7 @@ To keep the LLM conversation manageable:
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `AZURE_CLIENT_ID` | Yes | Application (client) ID from app registration |
-| `AZURE_TENANT_ID` | No | Directory (tenant) ID. Defaults to `"organizations"` (any work/school account) |
+| `AZURE_TENANT_ID` | No | Directory (tenant) ID. Defaults to `"organizations"` (any work/school account). Set this on shared dev machines to constrain cached-account selection to the intended tenant. |
 | `OPENAI_API_KEY` | Yes | OpenAI API key with access to `gpt-4.1-mini` |
 
 ## API Rate Limits

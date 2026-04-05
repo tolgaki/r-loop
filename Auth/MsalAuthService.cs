@@ -6,13 +6,17 @@ namespace RetrievalLoop.Auth;
 
 public sealed class MsalAuthService
 {
-    private static readonly string[] Scopes = ["Files.Read.All", "Sites.Read.All"];
+    private static readonly string[] SharePointScopes = ["Files.Read.All", "Sites.Read.All"];
+    private static readonly string[] ExternalItemScopes = ["ExternalItem.Read.All"];
+    private static readonly HashSet<string> TenantAliases =
+        ["common", "organizations", "consumers"];
 
     private readonly string _clientId;
     private readonly string _tenantId;
     private readonly SemaphoreSlim _appLock = new(1, 1);
     private IPublicClientApplication? _app;
     private bool _useBroker;
+    private string? _preferredAccountId;
 
     public MsalAuthService(string clientId, string tenantId = "organizations")
     {
@@ -21,13 +25,18 @@ public sealed class MsalAuthService
         _useBroker = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
     }
 
-    public async Task<string> GetTokenAsync(CancellationToken ct = default, bool forceRefresh = false)
+    public async Task<string> GetTokenAsync(
+        string dataSource,
+        CancellationToken ct = default,
+        bool forceRefresh = false)
     {
+        var scopes = GetScopesForDataSource(dataSource);
+
         if (_useBroker)
         {
             try
             {
-                return await AcquireTokenCoreAsync(ct, forceRefresh);
+                return await AcquireTokenCoreAsync(scopes, ct, forceRefresh);
             }
             catch (Exception ex) when (IsBrokerError(ex))
             {
@@ -37,47 +46,98 @@ public sealed class MsalAuthService
             }
         }
 
-        return await AcquireTokenCoreAsync(ct, forceRefresh);
+        return await AcquireTokenCoreAsync(scopes, ct, forceRefresh);
     }
 
-    private async Task<string> AcquireTokenCoreAsync(CancellationToken ct, bool forceRefresh = false)
+    private async Task<string> AcquireTokenCoreAsync(
+        string[] scopes,
+        CancellationToken ct,
+        bool forceRefresh = false)
     {
         var app = await GetOrCreateAppAsync();
 
         // Try silent auth from cache
-        var accounts = await app.GetAccountsAsync();
-        var account = accounts.FirstOrDefault();
+        var account = await SelectCachedAccountAsync(app);
 
         if (account is not null)
         {
             try
             {
-                var silentBuilder = app.AcquireTokenSilent(Scopes, account);
+                var silentBuilder = app.AcquireTokenSilent(scopes, account);
                 if (forceRefresh)
                     silentBuilder = silentBuilder.WithForceRefresh(true);
                 var silent = await silentBuilder.ExecuteAsync(ct);
+                RememberAccount(silent.Account);
                 return silent.AccessToken;
             }
             catch (MsalUiRequiredException) { }
         }
 
         // Try OS account via broker if enabled
-        if (_useBroker)
+        if (_useBroker && account is null)
         {
             try
             {
-                var brokerBuilder = app.AcquireTokenSilent(Scopes, PublicClientApplication.OperatingSystemAccount);
+                var brokerBuilder = app.AcquireTokenSilent(scopes, PublicClientApplication.OperatingSystemAccount);
                 if (forceRefresh)
                     brokerBuilder = brokerBuilder.WithForceRefresh(true);
                 var brokerSilent = await brokerBuilder.ExecuteAsync(ct);
+                RememberAccount(brokerSilent.Account);
                 return brokerSilent.AccessToken;
             }
             catch (MsalUiRequiredException) { }
         }
 
         // Interactive (browser or broker dialog)
-        var interactive = await app.AcquireTokenInteractive(Scopes).ExecuteAsync(ct);
+        var interactive = await app.AcquireTokenInteractive(scopes).ExecuteAsync(ct);
+        RememberAccount(interactive.Account);
         return interactive.AccessToken;
+    }
+
+    private async Task<IAccount?> SelectCachedAccountAsync(IPublicClientApplication app)
+    {
+        var candidates = FilterAccounts(await app.GetAccountsAsync()).ToList();
+
+        if (_preferredAccountId is not null)
+        {
+            var preferred = candidates.FirstOrDefault(account =>
+                string.Equals(account.HomeAccountId?.Identifier, _preferredAccountId, StringComparison.OrdinalIgnoreCase));
+            if (preferred is not null)
+                return preferred;
+        }
+
+        if (candidates.Count == 1)
+            return candidates[0];
+
+        if (candidates.Count > 1)
+        {
+            Console.Error.WriteLine(
+                "[Auth] Multiple cached accounts match the current configuration; interactive sign-in will be used.");
+        }
+
+        return null;
+    }
+
+    private IEnumerable<IAccount> FilterAccounts(IEnumerable<IAccount> accounts)
+    {
+        if (TenantAliases.Contains(_tenantId))
+            return accounts;
+
+        return accounts.Where(account =>
+            string.Equals(account.HomeAccountId?.TenantId, _tenantId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string[] GetScopesForDataSource(string dataSource) => dataSource switch
+    {
+        "sharePoint" or "oneDriveBusiness" => SharePointScopes,
+        "externalItem" => ExternalItemScopes,
+        _ => SharePointScopes
+    };
+
+    private void RememberAccount(IAccount? account)
+    {
+        if (account?.HomeAccountId?.Identifier is { Length: > 0 } identifier)
+            _preferredAccountId = identifier;
     }
 
     private async Task<IPublicClientApplication> GetOrCreateAppAsync()
