@@ -40,12 +40,16 @@ public sealed class RetrievalApiClient : IDisposable
         };
 
         var json = JsonSerializer.Serialize(request, RetrievalJsonContext.Default.RetrievalRequest);
-        return await SendWithRetryAsync(json, ct);
+        return await SendWithRetryAsync(json, dataSource, ct);
     }
 
-    private async Task<RetrievalResponse> SendWithRetryAsync(string json, CancellationToken ct, bool isRetry = false)
+    private async Task<RetrievalResponse> SendWithRetryAsync(
+        string json,
+        string dataSource,
+        CancellationToken ct,
+        bool isRetry = false)
     {
-        var token = await _authService.GetTokenAsync(ct, forceRefresh: isRetry);
+        var token = await _authService.GetTokenAsync(dataSource, ct, forceRefresh: isRetry);
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "copilot/retrieval")
         {
@@ -57,7 +61,7 @@ public sealed class RetrievalApiClient : IDisposable
 
         if (response.StatusCode == HttpStatusCode.Unauthorized && !isRetry)
         {
-            return await SendWithRetryAsync(json, ct, isRetry: true);
+            return await SendWithRetryAsync(json, dataSource, ct, isRetry: true);
         }
 
         if (response.StatusCode == HttpStatusCode.TooManyRequests && !isRetry)
@@ -65,7 +69,7 @@ public sealed class RetrievalApiClient : IDisposable
             var retryAfter = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10);
             Console.Error.WriteLine($"[Rate limited] Waiting {retryAfter.TotalSeconds:F0}s...");
             await Task.Delay(retryAfter, ct);
-            return await SendWithRetryAsync(json, ct, isRetry: true);
+            return await SendWithRetryAsync(json, dataSource, ct, isRetry: true);
         }
 
         if (!response.IsSuccessStatusCode)

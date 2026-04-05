@@ -108,13 +108,11 @@ public sealed class QueryOrchestrator
             new UserChatMessage($"Find documents related to: {userQuery}")
         };
 
-        var options = new ChatCompletionOptions
-        {
-            Tools = { SearchTool, FinishTool }
-        };
+        var options = CreateRetrievalOptions();
 
         var accumulatedResults = new List<RetrievalHit>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hasExecutedSearch = false;
 
         for (int iteration = 0; iteration < _maxIterations; iteration++)
         {
@@ -132,6 +130,7 @@ public sealed class QueryOrchestrator
                 // Execute all searches in parallel
                 if (searchCalls.Count > 0)
                 {
+                    hasExecutedSearch = true;
                     var searchTasks = searchCalls.Select(tc =>
                         ExecuteSearchAsync(tc, dataSource, iteration, ct)).ToArray();
                     var searchResults = await Task.WhenAll(searchTasks);
@@ -161,12 +160,22 @@ public sealed class QueryOrchestrator
             }
             else if (completion.FinishReason == ChatFinishReason.Stop)
             {
-                // LLM responded with text instead of tool call
+                messages.Add(new AssistantChatMessage(completion));
+
                 var text = completion.Content.FirstOrDefault()?.Text;
                 if (text is not null)
                     Console.Error.WriteLine($"[LLM] {text}");
 
-                return SerializeResults(accumulatedResults);
+                if (!hasExecutedSearch)
+                {
+                    Console.Error.WriteLine("[Warning] Model responded without using retrieval tools. Retrying with explicit guidance.");
+                    messages.Add(new UserChatMessage(
+                        "Use the available tools to complete the task. Start with search, then call finish when you have selected the best results."));
+                    continue;
+                }
+
+                Console.Error.WriteLine("[Warning] Model responded without calling finish. Forcing a final selection.");
+                return await ForceFinishAsync(messages, accumulatedResults, ct);
             }
             else
             {
@@ -175,8 +184,11 @@ public sealed class QueryOrchestrator
             }
         }
 
-        Console.Error.WriteLine($"[Warning] Max iterations ({_maxIterations}) reached. Returning all results.");
-        return SerializeResults(accumulatedResults);
+        if (!hasExecutedSearch)
+            throw new InvalidOperationException("The model did not call the retrieval tools.");
+
+        Console.Error.WriteLine($"[Warning] Max iterations ({_maxIterations}) reached. Forcing a final selection.");
+        return await ForceFinishAsync(messages, accumulatedResults, ct);
     }
 
     private string MergeSearchResult(
@@ -311,6 +323,68 @@ public sealed class QueryOrchestrator
     private static string SerializeResults(List<RetrievalHit> results)
     {
         return JsonSerializer.Serialize(results, RetrievalJsonContext.Default.ListRetrievalHit);
+    }
+
+    private static ChatCompletionOptions CreateRetrievalOptions()
+    {
+        return new ChatCompletionOptions
+        {
+            Tools = { SearchTool, FinishTool },
+            ToolChoice = ChatToolChoice.CreateRequiredChoice(),
+            AllowParallelToolCalls = true
+        };
+    }
+
+    private async Task<string> ForceFinishAsync(
+        List<ChatMessage> messages,
+        List<RetrievalHit> accumulatedResults,
+        CancellationToken ct)
+    {
+        if (accumulatedResults.Count == 0)
+        {
+            Console.Error.WriteLine("[Finish] No results accumulated; returning an empty selection.");
+            return SerializeResults(accumulatedResults);
+        }
+
+        var finishMessages = new List<ChatMessage>(messages)
+        {
+            new UserChatMessage(
+                "Call finish now using only the accumulated results already returned. Do not call search again.")
+        };
+
+        var finishOptions = new ChatCompletionOptions
+        {
+            Tools = { FinishTool },
+            ToolChoice = ChatToolChoice.CreateFunctionChoice("finish"),
+            AllowParallelToolCalls = false
+        };
+
+        ChatCompletion completion = await _chatClient.CompleteChatAsync(finishMessages, finishOptions, ct);
+        if (completion.FinishReason == ChatFinishReason.ToolCalls)
+        {
+            var finishCall = completion.ToolCalls.FirstOrDefault(tc => tc.FunctionName == "finish");
+            if (finishCall is not null)
+            {
+                var result = HandleFinish(finishCall, accumulatedResults);
+                if (result.IsFinished)
+                    return result.Output!;
+            }
+        }
+
+        Console.Error.WriteLine("[Warning] Forced finish did not produce a valid selection. Falling back to top-ranked results.");
+        return SerializeResults(SelectTopResults(accumulatedResults));
+    }
+
+    private static List<RetrievalHit> SelectTopResults(List<RetrievalHit> accumulatedResults, int maxResults = 5)
+    {
+        return accumulatedResults
+            .OrderByDescending(hit => hit.Extracts
+                .Select(extract => extract.RelevanceScore ?? double.NegativeInfinity)
+                .DefaultIfEmpty(double.NegativeInfinity)
+                .Max())
+            .ThenBy(hit => hit.ResourceMetadata?.GetValueOrDefault("title") ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Min(maxResults, accumulatedResults.Count))
+            .ToList();
     }
 
     private struct ToolCallResult
