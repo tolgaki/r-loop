@@ -74,7 +74,7 @@ rootCommand.SetAction(async parseResult =>
 
     try
     {
-        var authService = new MsalAuthService(clientId, tenantId);
+        using var authService = new MsalAuthService(clientId, tenantId);
         using var retrievalClient = new RetrievalApiClient(authService);
         var orchestrator = new QueryOrchestrator(retrievalClient, openAiKey, maxIterations);
 

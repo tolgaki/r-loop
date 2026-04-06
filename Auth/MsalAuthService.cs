@@ -4,7 +4,7 @@ using Microsoft.Identity.Client.Extensions.Msal;
 
 namespace RetrievalLoop.Auth;
 
-public sealed class MsalAuthService
+public sealed class MsalAuthService : IDisposable
 {
     private static readonly string[] SharePointScopes = ["Files.Read.All", "Sites.Read.All"];
     private static readonly string[] ExternalItemScopes = ["ExternalItem.Read.All"];
@@ -14,8 +14,8 @@ public sealed class MsalAuthService
     private readonly string _clientId;
     private readonly string _tenantId;
     private readonly SemaphoreSlim _appLock = new(1, 1);
-    private IPublicClientApplication? _app;
-    private bool _useBroker;
+    private volatile IPublicClientApplication? _app;
+    private volatile bool _useBroker;
     private string? _preferredAccountId;
 
     public MsalAuthService(string clientId, string tenantId = "organizations")
@@ -41,8 +41,16 @@ public sealed class MsalAuthService
             catch (Exception ex) when (IsBrokerError(ex))
             {
                 Console.Error.WriteLine("[Auth] Broker unavailable, falling back to browser auth...");
-                _useBroker = false;
-                _app = null;
+                await _appLock.WaitAsync(ct);
+                try
+                {
+                    _useBroker = false;
+                    _app = null;
+                }
+                finally
+                {
+                    _appLock.Release();
+                }
             }
         }
 
@@ -131,8 +139,10 @@ public sealed class MsalAuthService
     {
         "sharePoint" or "oneDriveBusiness" => SharePointScopes,
         "externalItem" => ExternalItemScopes,
-        _ => SharePointScopes
+        _ => throw new ArgumentOutOfRangeException(nameof(dataSource), dataSource, "Unsupported data source")
     };
+
+    public void Dispose() => _appLock.Dispose();
 
     private void RememberAccount(IAccount? account)
     {

@@ -47,9 +47,10 @@ public sealed class RetrievalApiClient : IDisposable
         string json,
         string dataSource,
         CancellationToken ct,
-        bool isRetry = false)
+        bool authRetried = false,
+        bool rateLimitRetried = false)
     {
-        var token = await _authService.GetTokenAsync(dataSource, ct, forceRefresh: isRetry);
+        var token = await _authService.GetTokenAsync(dataSource, ct, forceRefresh: authRetried);
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "copilot/retrieval")
         {
@@ -59,17 +60,17 @@ public sealed class RetrievalApiClient : IDisposable
 
         using var response = await _http.SendAsync(httpRequest, ct);
 
-        if (response.StatusCode == HttpStatusCode.Unauthorized && !isRetry)
+        if (response.StatusCode == HttpStatusCode.Unauthorized && !authRetried)
         {
-            return await SendWithRetryAsync(json, dataSource, ct, isRetry: true);
+            return await SendWithRetryAsync(json, dataSource, ct, authRetried: true, rateLimitRetried);
         }
 
-        if (response.StatusCode == HttpStatusCode.TooManyRequests && !isRetry)
+        if (response.StatusCode == HttpStatusCode.TooManyRequests && !rateLimitRetried)
         {
-            var retryAfter = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10);
+            var retryAfter = GetRetryDelay(response);
             Console.Error.WriteLine($"[Rate limited] Waiting {retryAfter.TotalSeconds:F0}s...");
             await Task.Delay(retryAfter, ct);
-            return await SendWithRetryAsync(json, dataSource, ct, isRetry: true);
+            return await SendWithRetryAsync(json, dataSource, ct, authRetried, rateLimitRetried: true);
         }
 
         if (!response.IsSuccessStatusCode)
@@ -84,6 +85,19 @@ public sealed class RetrievalApiClient : IDisposable
         var responseBody = await response.Content.ReadAsStringAsync(ct);
         return JsonSerializer.Deserialize(responseBody, RetrievalJsonContext.Default.RetrievalResponse)
             ?? new RetrievalResponse();
+    }
+
+    private static TimeSpan GetRetryDelay(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter?.Delta is TimeSpan delta)
+            return delta;
+        if (retryAfter?.Date is DateTimeOffset date)
+        {
+            var delay = date - DateTimeOffset.UtcNow;
+            return delay > TimeSpan.Zero ? delay : TimeSpan.Zero;
+        }
+        return TimeSpan.FromSeconds(10);
     }
 
     private static string? TryExtractGraphError(string body)

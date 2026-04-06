@@ -111,7 +111,7 @@ public sealed class QueryOrchestrator
         var options = CreateRetrievalOptions();
 
         var accumulatedResults = new List<RetrievalHit>();
-        var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var hasExecutedSearch = false;
 
         for (int iteration = 0; iteration < _maxIterations; iteration++)
@@ -138,7 +138,7 @@ public sealed class QueryOrchestrator
                     for (int i = 0; i < searchCalls.Count; i++)
                     {
                         var toolMessage = MergeSearchResult(
-                            searchResults[i], accumulatedResults, seenUrls);
+                            searchResults[i], accumulatedResults, seenKeys);
                         messages.Add(new ToolChatMessage(searchCalls[i].Id, toolMessage));
                     }
                 }
@@ -194,14 +194,14 @@ public sealed class QueryOrchestrator
     private string MergeSearchResult(
         SearchResult result,
         List<RetrievalHit> accumulatedResults,
-        HashSet<string> seenUrls)
+        HashSet<string> seenKeys)
     {
         if (!result.IsSuccess)
             return result.Error!;
 
         var hits = result.Hits!;
         var uniqueHits = hits
-            .Where(h => h.WebUrl is null || seenUrls.Add(h.WebUrl))
+            .Where(h => seenKeys.Add(GetDeduplicationKey(h)))
             .ToList();
         var dupeCount = hits.Count - uniqueHits.Count;
 
@@ -318,6 +318,15 @@ public sealed class QueryOrchestrator
         }
 
         return sb.ToString();
+    }
+
+    private static string GetDeduplicationKey(RetrievalHit hit)
+    {
+        if (hit.WebUrl is not null)
+            return hit.WebUrl;
+        var title = hit.ResourceMetadata?.GetValueOrDefault("title") ?? "";
+        var extract = hit.Extracts.FirstOrDefault()?.Text ?? "";
+        return $"\0{title}\0{extract}";
     }
 
     private static string SerializeResults(List<RetrievalHit> results)
